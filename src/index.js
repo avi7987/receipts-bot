@@ -21,6 +21,8 @@ import { readReceipt, visionAvailable } from './vision.js';
 import { appendRow, rowFrom, sheetUrl, sheetsConfigured, stampChecked, findRow, pendingSummary, updateRowFields, pendingRows, markDone } from './sheets.js';
 import { saveReceipt, storageMode, saveForServing, resolveServed, servingConfigured } from './storage.js';
 
+import { fileMeta, openFile } from './drive.js';
+import { Readable } from 'stream';
 import * as ledger from './ledger.js';
 import { buildBookmarklet } from './bookmarklet.js';
 import {
@@ -609,6 +611,37 @@ const PENDING_KEY = process.env.LINK_SECRET
   ? crypto.createHash('sha256').update(`${process.env.LINK_SECRET}:pending`).digest('hex').slice(0, 32)
   : null;
 
+
+// ── קבלות ששמורות בדרייב ────────────────────────────────────────────
+//
+//  כשמישהו אחר (למשל עוזר AI) מזין את השורה ושומר את התמונה בדרייב,
+//  בעמודת הקבלה יש קישור של דרייב. הסימנייה לא יכולה להוריד אותו
+//  ישירות — דרייב לא מאפשר הורדה מתוך דף של אתר אחר. לכן /pending
+//  מחליף אותו בכתובת שלנו, /g/<מזהה>, והשרת מוריד את הקובץ מדרייב
+//  בעזרת חשבון השירות ומגיש אותו לסימנייה.
+//
+//  מגישים רק קבצים שיושבים בתיקיית הקבלות (RECEIPTS_DRIVE_FOLDER_ID).
+//  בלי ההגבלה, מי שמחזיק במפתח היה יכול למשוך כל קובץ ששותף עם חשבון
+//  השירות — כולל התיקיות של העמיתים.
+const RECEIPTS_DRIVE_FOLDER = (process.env.RECEIPTS_DRIVE_FOLDER_ID || '').trim();
+const DRIVE_MIME = /^(image\/(jpeg|png|webp|heic|heif|gif)|application\/pdf)$/i;
+
+function driveFileId(link) {
+  const s = String(link || '');
+  if (!/^https:\/\/(drive|docs)\.google\.com\//.test(s)) return null;
+  const m = /\/file\/d\/([A-Za-z0-9_-]{10,})/.exec(s) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(s);
+  return m ? m[1] : null;
+}
+
+function withDriveProxy(rows) {
+  const base = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+  if (!base || !PENDING_KEY) return rows;
+  return rows.map((r) => {
+    const id = driveFileId(r.url);
+    return id ? { ...r, url: `${base}/g/${id}?k=${PENDING_KEY}` } : r;
+  });
+}
+
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -691,7 +724,7 @@ document.getElementById('copy').addEventListener('click',async function(){
       return;
     }
     try {
-      const rows = await pendingRows();
+      const rows = withDriveProxy(await pendingRows());
       res.writeHead(200, cors(req, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }));
       res.end(JSON.stringify({ ok: true, count: rows.length, rows }));
     } catch (e) {
@@ -728,6 +761,46 @@ document.getElementById('copy').addEventListener('click',async function(){
       console.error('/done נכשל:', e.message || e);
       res.writeHead(500, cors(req, { 'Content-Type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: short(e.message) }));
+    }
+    return;
+  }
+
+  // קבלה מדרייב: /g/<מזהה הקובץ>?k=...
+  if (url.pathname.startsWith('/g/')) {
+    if (!PENDING_KEY || url.searchParams.get('k') !== PENDING_KEY) {
+      res.writeHead(403, cors(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      res.end('אין גישה');
+      return;
+    }
+    const id = url.pathname.slice(3);
+    if (!/^[A-Za-z0-9_-]{10,}$/.test(id) || !RECEIPTS_DRIVE_FOLDER) {
+      res.writeHead(404, cors(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      res.end(RECEIPTS_DRIVE_FOLDER ? 'לא נמצא' : 'תיקיית הקבלות בדרייב לא הוגדרה');
+      return;
+    }
+    try {
+      const meta = await fileMeta(id);
+      const ok = meta && !meta.trashed
+        && (meta.parents || []).includes(RECEIPTS_DRIVE_FOLDER)
+        && DRIVE_MIME.test(meta.mimeType || '');
+      if (!ok) {
+        res.writeHead(404, cors(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+        res.end('לא נמצא');
+        return;
+      }
+      const file = await openFile(id);
+      res.writeHead(200, cors(req, {
+        'Content-Type': meta.mimeType,
+        ...(meta.size ? { 'Content-Length': meta.size } : {}),
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.name || id)}`,
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      }));
+      Readable.fromWeb(file.body).pipe(res);
+    } catch (e) {
+      console.error('/g נכשל:', e.message || e);
+      res.writeHead(502, cors(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      res.end('הורדה מדרייב נכשלה');
     }
     return;
   }
